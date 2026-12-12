@@ -16,7 +16,6 @@ import { MkSkeleton } from '@mk-kit/ui/data';
 import { MkDialogService, MkToastService, MkTooltip } from '@mk-kit/ui/feedback';
 import { MkLightboxService } from '@mk-kit/ui/media';
 import { MkInput } from '@mk-kit/ui/forms';
-import { MkDrag, MkDropZone, type MkDropZoneEvent } from '@mk-kit/ui/dnd';
 import { MkHotkeysService } from '@mk-kit/ui/directives';
 import type { Entry, Listing, SearchHit, SearchResult } from '../../../../shared/types';
 import { ApiService, errorMessage } from '../core/api.service';
@@ -26,6 +25,7 @@ import { UploaderService, filesFromDataTransfer } from '../core/uploader.service
 import { ago, bytes, dateTime } from '../core/format';
 import { iconClass, iconFor, kindOf } from '../core/file-kind';
 import { FolderTree } from '../shared/folder-tree';
+import { armDrag, canDropInto, draggedPaths, parentPath, startDrag } from '../shared/drag';
 import { Preview } from '../shared/preview';
 import { ShareDialog, type ShareDialogData } from '../shared/share-dialog';
 import { FolderDetailsDialog, type FolderDetailsData } from '../shared/folder-details-dialog';
@@ -50,14 +50,14 @@ const HIDDEN_KEY = 'mk-drive.showHidden';
 @Component({
   selector: 'app-browse',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [NgTemplateOutlet, MkInput, MkButton, MkIcon, MkBreadcrumb, MkBreadcrumbItem, MkDrawer, MkSplitter, MkMenu, MkMenuItem, MkMenuTrigger, MkContextMenuTrigger, MkTable, MkTableCell, MkSwitch, MkEmptyState, MkSkeleton, MkTooltip, MkDrag, MkDropZone, FolderTree, Preview],
+  imports: [NgTemplateOutlet, MkInput, MkButton, MkIcon, MkBreadcrumb, MkBreadcrumbItem, MkDrawer, MkSplitter, MkMenu, MkMenuItem, MkMenuTrigger, MkContextMenuTrigger, MkTable, MkTableCell, MkSwitch, MkEmptyState, MkSkeleton, MkTooltip, FolderTree, Preview],
   template: `
-    <div class="browse" (dragenter)="onDragEnter($event)" (dragover)="onDragOver($event)" (dragleave)="onDragLeave()" (drop)="onDrop($event)" [class.browse--dropping]="dropping()">
+    <div class="browse" (dragend)="dropTarget.set(null)" (dragenter)="onDragEnter($event)" (dragover)="onDragOver($event)" (dragleave)="onDragLeave()" (drop)="onDrop($event)" [class.browse--dropping]="dropping()">
       <header class="bar">
         <mk-breadcrumb class="crumbs">
           @for (c of crumbs(); track c.path) {
             <mk-breadcrumb-item [href]="c.last ? undefined : '/d/' + encode(c.path)" (click)="c.last ? null : go($event, c.path)">
-              <span class="crumb" mkDropZone [mkDropZoneData]="c.path" [mkDropZoneDisabled]="c.last || !canWrite()" (mkDropZoneDropped)="droppedInto($event)">
+              <span class="crumb" [class.crumb--drop]="dropTarget() === c.path" (dragover)="dragOver($event, c.path)" (dragleave)="dropTarget.set(null)" (drop)="dropOn($event, c.path)">
                 @if ($first) {
                   <mk-icon [name]="locationIcon()" size="sm" />
                 }
@@ -93,6 +93,15 @@ const HIDDEN_KEY = 'mk-drive.showHidden';
                 <mk-menu-item (action)="pickFiles(true)"><mk-icon name="folder-plus" size="sm" /> A folder</mk-menu-item>
               </mk-menu>
               <button mkButton variant="outline" size="sm" (click)="newFolder()"><mk-icon name="folder-plus" size="sm" /> <span class="lbl">New folder</span></button>
+            }
+            @if (here(); as dir) {
+              <button mkButton variant="ghost" size="sm" (click)="share(dir)" mkTooltip="Share this folder: a link, or with a person"><mk-icon name="link" size="sm" /> <span class="lbl">Share</span></button>
+              @if (canWrite()) {
+                <button mkButton variant="ghost" size="sm" (click)="renameFolder(dir)" mkTooltip="Rename this folder"><mk-icon name="edit" size="sm" /> <span class="lbl">Rename</span></button>
+              }
+              <button mkButton variant="ghost" size="sm" iconOnly aria-label="More for this folder" mkTooltip="More for this folder" [mkMenuTriggerFor]="folderMenu" (click)="ctxFolder.set(dir)"><mk-icon name="ellipsis-vertical" size="sm" /></button>
+            }
+            @if (canWrite()) {
               @if (!sharedRoot()) {
                 <button mkButton variant="ghost" size="sm" iconOnly aria-label="Trash" mkTooltip="Trash" (click)="openTrash()"><mk-icon name="trash" size="sm" /></button>
               }
@@ -105,13 +114,13 @@ const HIDDEN_KEY = 'mk-drive.showHidden';
 
       @if (wide()) {
         <mk-splitter class="panes" [position]="22" [min]="14" [max]="45">
-          <app-folder-tree mkSplitterStart class="tree" [root]="treeRoot()" [current]="path()" [version]="treeVersion()" (navigate)="open($event)" />
-          <div mkSplitterEnd class="list" [mkContextMenuTriggerFor]="rowMenu" (contextmenu)="onContextMenu($event)">
+          <app-folder-tree mkSplitterStart class="tree" [root]="treeRoot()" [current]="path()" [version]="treeVersion()" [movable]="canWrite()" (navigate)="open($event)" [mkContextMenuTriggerFor]="folderMenu" (menu)="ctxFolder.set($event ? folderEntry($event) : null)" (dropped)="moveInto($event.paths, $event.to)" />
+          <div mkSplitterEnd class="list" [mkContextMenuTriggerFor]="rowMenu" (contextmenu)="onContextMenu($event)" (pointerdown)="armRow($event)" (dragstart)="dragRow($event)" (dragover)="dragOver($event, folderAt($event))" (drop)="dropOn($event, folderAt($event))">
             <ng-container *ngTemplateOutlet="list" />
           </div>
         </mk-splitter>
       } @else {
-        <div class="list" [mkContextMenuTriggerFor]="rowMenu" (contextmenu)="onContextMenu($event)">
+        <div class="list" [mkContextMenuTriggerFor]="rowMenu" (contextmenu)="onContextMenu($event)" (pointerdown)="armRow($event)" (dragstart)="dragRow($event)" (dragover)="dragOver($event, folderAt($event))" (drop)="dropOn($event, folderAt($event))">
           <ng-container *ngTemplateOutlet="list" />
         </div>
       }
@@ -146,8 +155,8 @@ const HIDDEN_KEY = 'mk-drive.showHidden';
       } @else if (view() === 'grid') {
         <div class="grid" role="list">
           @for (row of rows(); track row.id) {
-            <div class="card" role="listitem" [class.card--selected]="isSelected(row)" [attr.data-path]="row.entry.path" mkDropZone [mkDropZoneData]="row.entry.path" [mkDropZoneDisabled]="row.entry.kind !== 'dir' || !canWrite()" (mkDropZoneDropped)="droppedInto($event)">
-              <button type="button" class="card__body" mkDrag [mkDragData]="row.entry.path" [mkDragDisabled]="!canWrite()" (click)="cardClick($event, row)" [attr.aria-label]="row.entry.name">
+            <div class="card" role="listitem" [class.card--selected]="isSelected(row)" [class.card--drop]="dropTarget() === row.entry.path" [attr.data-path]="row.entry.path">
+              <button type="button" class="card__body" (click)="cardClick($event, row)" [attr.aria-label]="row.entry.name">
                 <span class="card__media">
                   @if (row.entry.thumb) {
                     <img [src]="api.thumbUrl(row.entry.path, 320)" [alt]="" loading="lazy" decoding="async" (error)="$any($event.target).hidden = true" />
@@ -170,8 +179,8 @@ const HIDDEN_KEY = 'mk-drive.showHidden';
       } @else {
         <mk-table [columns]="columns" [data]="rows()" trackKey="id" density="compact" [stackAt]="560" [clickableRows]="true" [stickyHeader]="true" selectable [(selected)]="selected" (rowClick)="activate($event)" (sortChange)="sortChanged($event)">
           <ng-template mkTableCell="name" let-row="row">
-            <span class="name" [class.name--hidden]="row.entry.hidden" [attr.data-path]="row.entry.path" mkDropZone [mkDropZoneData]="row.entry.path" [mkDropZoneDisabled]="row.entry.kind !== 'dir' || !canWrite()" (mkDropZoneDropped)="droppedInto($event)">
-              <span class="name__drag" mkDrag [mkDragData]="row.entry.path" [mkDragDisabled]="!canWrite()">
+            <span class="name" [class.name--hidden]="row.entry.hidden" [class.name--drop]="dropTarget() === row.entry.path" [attr.data-path]="row.entry.path">
+              <span class="name__drag">
                 <mk-icon [name]="icon(row.entry)" size="sm" [class]="iconClass(row.entry, 'name__icon')" />
                 <span class="name__text">{{ row.entry.name }}@if (searching()) {<span class="muted name__where">{{ parentOf(row.entry.path) }}</span>}@if (row.entry.snippet) {<span class="name__where snippet">{{ row.entry.snippet }}</span>}</span>
                 @if (drive.isStarred(row.entry.path)) {
@@ -214,6 +223,28 @@ const HIDDEN_KEY = 'mk-drive.showHidden';
         <mk-menu-item (action)="newFolder()"><mk-icon name="folder-plus" size="sm" /> New folder</mk-menu-item>
         <mk-menu-item (action)="pickFiles(false)"><mk-icon name="upload" size="sm" /> Upload files</mk-menu-item>
         <mk-menu-item (action)="reload()"><mk-icon name="refresh-cw" size="sm" /> Refresh</mk-menu-item>
+      } @else {
+        <mk-menu-item (action)="reload()"><mk-icon name="refresh-cw" size="sm" /> Refresh</mk-menu-item>
+      }
+    </mk-menu>
+
+    <mk-menu #folderMenu>
+      @if (ctxFolder(); as dir) {
+        @if (dir.path !== path()) {
+          <mk-menu-item (action)="open(dir.path)"><mk-icon name="folder-open" size="sm" /> Open</mk-menu-item>
+        }
+        @if (dir.path !== treeRoot()) {
+          <mk-menu-item (action)="downloadFolder(dir)"><mk-icon name="download" size="sm" /> Download</mk-menu-item>
+          <mk-menu-item (action)="share(dir)"><mk-icon name="link" size="sm" /> Share…</mk-menu-item>
+          <mk-menu-item (action)="toggleStar(dir)"><mk-icon [name]="drive.isStarred(dir.path) ? 'star-off' : 'star'" size="sm" /> {{ drive.isStarred(dir.path) ? 'Remove star' : 'Star' }}</mk-menu-item>
+        }
+        <mk-menu-item (action)="details(dir)"><mk-icon name="info" size="sm" /> Details…</mk-menu-item>
+        @if (canWrite() && dir.path !== treeRoot()) {
+          <mk-menu-item (action)="renameFolder(dir)"><mk-icon name="edit" size="sm" /> Rename</mk-menu-item>
+          <mk-menu-item (action)="transferFolder('move', dir)"><mk-icon name="folder-open" size="sm" /> Move to…</mk-menu-item>
+          <mk-menu-item (action)="transferFolder('copy', dir)"><mk-icon name="copy" size="sm" /> Copy to…</mk-menu-item>
+          <mk-menu-item danger (action)="deleteFolder(dir)"><mk-icon name="trash" size="sm" /> Delete</mk-menu-item>
+        }
       } @else {
         <mk-menu-item (action)="reload()"><mk-icon name="refresh-cw" size="sm" /> Refresh</mk-menu-item>
       }
@@ -276,7 +307,7 @@ const HIDDEN_KEY = 'mk-drive.showHidden';
         margin: -2px -6px;
         border-radius: var(--mk-radius-sm);
       }
-      .crumb.mk-drop-zone--receiving {
+      .crumb--drop {
         background: var(--mk-primary-subtle);
         color: var(--mk-primary-subtle-text);
       }
@@ -332,8 +363,10 @@ const HIDDEN_KEY = 'mk-drive.showHidden';
         gap: var(--mk-space-2);
         min-width: 0;
       }
-      .name__drag.mk-drag--dragging {
-        opacity: 0.5;
+      .name--drop,
+      .card--drop {
+        outline: var(--mk-border-width-strong) dashed var(--mk-primary);
+        background-color: color-mix(in srgb, var(--mk-primary) 8%, transparent);
       }
       .name__icon {
         flex: none;
@@ -557,6 +590,16 @@ export class BrowsePage {
   protected readonly sort = signal<{ key: SortKey; dir: 'asc' | 'desc' }>({ key: 'name', dir: 'asc' });
   protected readonly selected = signal<Row[]>([]);
   protected readonly ctxRow = signal<Row | null>(null);
+  /** The folder the folder menu is about: the open one (from the bar) or the one right-clicked in the tree. */
+  protected readonly ctxFolder = signal<Entry | null>(null);
+  /** The open folder, when it is something to share or rename (a location itself, or the top of a share, is not). */
+  protected readonly here = computed(() => {
+    const l = this.listing();
+    return l && l.dir.path === this.path() && this.path() !== this.treeRoot() ? l.dir : null;
+  });
+  /** The folder a drag is hovering, to outline it. */
+  protected readonly dropTarget = signal<string | null>(null);
+  private readonly tree = viewChild(FolderTree);
   protected readonly previewEntry = signal<Entry | null>(null);
   protected readonly previewOpen = signal(false);
   /** The files of this listing that open in the drawer (images go to the lightbox), for ← / → inside it. */
@@ -762,6 +805,13 @@ export class BrowsePage {
     this.activate(row);
   }
 
+  /** A folder known only by its path (a node of the tree): enough of an entry for the dialogs and the menu. */
+  folderEntry(path: string): Entry {
+    if (path === this.listing()?.dir.path) return this.listing()!.dir;
+    const name = path.split('/').pop() ?? path;
+    return { name, path, kind: 'dir', size: 0, mtime: 0, mime: '', etag: '', hidden: name.startsWith('.') };
+  }
+
   parentOf(path: string): string {
     return path.includes('/') ? path.slice(0, path.lastIndexOf('/')) : path;
   }
@@ -884,16 +934,107 @@ export class BrowsePage {
     a.click();
   }
 
-  // ---- in-app drag and drop: rows onto folder rows or breadcrumbs ----
-  async droppedInto(ev: MkDropZoneEvent<string, string>): Promise<void> {
-    const target = ev.zone.mkDropZoneData();
-    const dragged = ev.item.mkDragData();
-    if (!target || !dragged || !this.canWrite()) return;
-    const inSelection = this.selected().some((r) => r.id === dragged);
-    const paths = inSelection ? this.selectedPaths() : [dragged];
-    if (paths.some((p) => p === target || target.startsWith(p + '/') || p.slice(0, p.lastIndexOf('/')) === target)) return;
-    await this.ops.transfer('move', paths, target);
-    this.reload();
+  // ---- a folder by itself: the open one, or one in the tree ----
+  /**
+   * After something changed outside the listing: re-read those folders in the tree, then go where the open folder went
+   * (`from` became `to`, or is gone) or just list again.
+   */
+  private async settle(dirs: string[], from?: string, to?: string | null): Promise<void> {
+    await this.tree()?.refreshDirs(dirs);
+    const cur = this.path();
+    if (from && (cur === from || cur.startsWith(from + '/'))) this.open(to ? to + cur.slice(from.length) : parentPath(from));
+    else this.reload();
+  }
+
+  async renameFolder(entry: Entry): Promise<void> {
+    if (!this.canWrite()) return;
+    const name = await this.dialog.prompt({ title: `Rename “${entry.name}”`, label: 'New name', value: entry.name, confirmText: 'Rename' });
+    if (!name?.trim() || name.trim() === entry.name) return;
+    try {
+      const r = await this.api.renameEntry(entry.path, name.trim());
+      await this.settle([parentPath(entry.path)], entry.path, r.path);
+    } catch (e) {
+      this.toast.danger(errorMessage(e));
+    }
+  }
+
+  async deleteFolder(entry: Entry): Promise<void> {
+    if (!this.canWrite()) return;
+    if (!(await this.dialog.confirm({ title: `Move “${entry.name}” to the trash?`, message: 'You can restore it from the trash for 30 days.', confirmText: 'Delete', tone: 'danger' }))) return;
+    const parent = parentPath(entry.path);
+    const done = await this.ops.delete([entry.path], () => void this.settle([parent]));
+    if (done.length) await this.settle([parent], entry.path, null);
+  }
+
+  async transferFolder(kind: 'move' | 'copy', entry: Entry): Promise<void> {
+    const parent = parentPath(entry.path);
+    const to = await this.ops.pickFolder({ title: kind === 'move' ? `Move “${entry.name}” to` : `Copy “${entry.name}” to`, confirmText: kind === 'move' ? 'Move here' : 'Copy here', start: parent, moving: kind === 'move' ? [entry.path] : undefined });
+    if (!to) return;
+    const done = await this.ops.transfer(kind, [entry.path], to);
+    if (kind === 'move' && done.length) await this.settle([parent, to], entry.path, done[0].to);
+    else await this.settle([to]);
+  }
+
+  downloadFolder(entry: Entry): void {
+    const a = document.createElement('a');
+    a.href = this.api.zipUrl([entry.path]);
+    a.download = '';
+    a.click();
+  }
+
+  // ---- in-app drag and drop: rows, cards and tree folders onto folder rows, cards, breadcrumbs or the tree ----
+  /** The row or card under the pointer (the table draws its own rows; ours is the name cell inside). */
+  private rowEl(ev: Event): { el: HTMLElement; path: string } | null {
+    const t = ev.target as HTMLElement;
+    const el = t.closest<HTMLElement>('tr, .card') ?? t.closest<HTMLElement>('[data-path]');
+    const path = (el?.matches('[data-path]') ? el : el?.querySelector<HTMLElement>('[data-path]'))?.dataset['path'];
+    return el && path ? { el, path } : null;
+  }
+
+  armRow(ev: PointerEvent): void {
+    const row = this.rowEl(ev);
+    armDrag(ev, row?.el ?? null, this.canWrite());
+  }
+
+  /** Dragging a selected row takes the whole selection along. */
+  dragRow(ev: DragEvent): void {
+    const path = this.rowEl(ev)?.path;
+    if (!path || !this.canWrite()) return;
+    startDrag(ev, this.selected().some((r) => r.id === path) ? this.selectedPaths() : [path]);
+  }
+
+  /** Where a drop in the list lands: the folder under the pointer, else the open folder (for something dragged out of the tree). */
+  folderAt(ev: DragEvent): string {
+    const path = this.rowEl(ev)?.path;
+    return this.rows().find((r) => r.id === path && r.entry.kind === 'dir')?.id ?? this.path();
+  }
+
+  dragOver(ev: DragEvent, target: string): void {
+    const paths = draggedPaths(ev);
+    if (!paths || !this.canWrite() || !canDropInto(paths, target)) {
+      this.dropTarget.set(null);
+      return;
+    }
+    ev.preventDefault();
+    ev.dataTransfer!.dropEffect = 'move';
+    this.dropTarget.set(target);
+  }
+
+  dropOn(ev: DragEvent, target: string): void {
+    const paths = draggedPaths(ev);
+    this.dropTarget.set(null);
+    if (!paths) return;
+    ev.preventDefault();
+    void this.moveInto(paths, target);
+  }
+
+  async moveInto(paths: string[], target: string): Promise<void> {
+    if (!this.canWrite() || !canDropInto(paths, target)) return;
+    const done = await this.ops.transfer('move', paths, target);
+    // the open folder may be the one that moved, or lie inside it
+    const cur = this.path();
+    const mine = done.find((r) => cur === r.from || cur.startsWith(r.from + '/'));
+    await this.settle([...new Set(paths.map(parentPath)), target], mine?.from, mine?.to);
   }
 
   // ---- files from the desktop ----
