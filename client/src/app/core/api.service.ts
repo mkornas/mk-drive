@@ -397,6 +397,10 @@ export class ApiService {
   shareLink(id: string): string {
     return `${location.origin}/s/${id}`;
   }
+  /** The bytes of a shared file, for a link without a password: what a service that downloads the file needs instead of the page. */
+  shareFileLink(id: string): string {
+    return `${location.origin}/api/s/${id}/file`;
+  }
   // public side
   shareInfo(id: string): Promise<ShareInfo> {
     return this.get(`/api/s/${encodeURIComponent(id)}`);

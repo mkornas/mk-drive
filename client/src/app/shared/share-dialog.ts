@@ -2,7 +2,7 @@ import { ChangeDetectionStrategy, Component, computed, inject, signal } from '@a
 import { MK_OVERLAY_DATA, MkOverlayRef } from '@mk-kit/ui/core';
 import { MkButton } from '@mk-kit/ui/button';
 import { MkIcon } from '@mk-kit/ui/icon';
-import { MkDialog, MkToastService } from '@mk-kit/ui/feedback';
+import { MkDialog, MkToastService, MkTooltip } from '@mk-kit/ui/feedback';
 import { MkFormField, MkInput, MkSelect, type MkSelectOption } from '@mk-kit/ui/forms';
 import { MkTag } from '@mk-kit/ui/data';
 import type { Entry, Share, ShareMode, UserShare } from '../../../../shared/types';
@@ -36,7 +36,7 @@ const EXPIRY: MkSelectOption[] = [
 @Component({
   selector: 'app-share-dialog',
   changeDetection: ChangeDetectionStrategy.OnPush,
-  imports: [MkDialog, MkButton, MkIcon, MkFormField, MkInput, MkSelect, MkTag],
+  imports: [MkDialog, MkButton, MkIcon, MkFormField, MkInput, MkSelect, MkTag, MkTooltip],
   template: `
     <mk-dialog [dialogTitle]="'Share “' + data.entry.name + '”'">
       @if (created(); as s) {
@@ -47,6 +47,9 @@ const EXPIRY: MkSelectOption[] = [
             <button mkButton (click)="copy(s)"><mk-icon name="copy" size="sm" /> Copy</button>
           </div>
           <p class="muted small">{{ s.expiresAt ? 'Expires ' + f.dateTime(s.expiresAt) : 'Does not expire' }} · you can remove it below at any time.</p>
+          @if (s.kind === 'file' && !s.locked) {
+            <p class="muted small direct">For a service that fetches the file itself (a scheduler, a publishing tool): <button mkButton variant="ghost" size="sm" (click)="copy(s, false, true)"><mk-icon name="file-down" size="sm" /> Copy the direct file link</button></p>
+          }
         </div>
       } @else {
         <form class="form" (submit)="create($event)">
@@ -100,7 +103,10 @@ const EXPIRY: MkSelectOption[] = [
                 </div>
                 <div class="muted small">{{ s.expiresAt ? 'expires ' + f.ago(s.expiresAt).replace(' ago', '') : 'no expiry' }} · opened {{ s.hits }}×{{ s.lastHitAt ? ', last ' + f.ago(s.lastHitAt) : '' }}</div>
               </div>
-              <button mkButton variant="ghost" size="sm" iconOnly aria-label="Copy link" (click)="copy(s)"><mk-icon name="copy" size="sm" /></button>
+              @if (s.kind === 'file' && !s.locked) {
+                <button mkButton variant="ghost" size="sm" iconOnly aria-label="Copy the direct file link" mkTooltip="Copy the direct file link" (click)="copy(s, false, true)"><mk-icon name="file-down" size="sm" /></button>
+              }
+              <button mkButton variant="ghost" size="sm" iconOnly aria-label="Copy link" mkTooltip="Copy link" (click)="copy(s)"><mk-icon name="copy" size="sm" /></button>
               <button mkButton variant="ghost" size="sm" iconOnly tone="danger" aria-label="Remove link" (click)="remove(s)"><mk-icon name="link-off" size="sm" /></button>
             </li>
           }
@@ -243,10 +249,11 @@ export class ShareDialog {
     }
   }
 
-  async copy(s: Share, quiet = false): Promise<void> {
+  /** `direct`: the address of the file's bytes instead of the link's page, for something that downloads rather than a person who looks. */
+  async copy(s: Share, quiet = false, direct = false): Promise<void> {
     try {
-      await navigator.clipboard.writeText(this.api.shareLink(s.id));
-      this.toast.success('Link copied');
+      await navigator.clipboard.writeText(direct ? this.api.shareFileLink(s.id) : this.api.shareLink(s.id));
+      this.toast.success(direct ? 'Direct file link copied' : 'Link copied');
     } catch {
       if (!quiet) this.toast.warning('Could not copy — select the link and copy it by hand');
     }
